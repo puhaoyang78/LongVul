@@ -8,8 +8,8 @@ from torch import nn
 from torch.nn import functional as F
 from transformers import XLNetModel
 
-from window_inputs import BASELINE_WEIGHTS
-from rgcl.config import BATCH_SIZE
+from benchmark.data import BASELINE_WEIGHTS
+from vendor.rgcl.config import BATCH_SIZE
 
 UPSTREAM_REVISION = Path(__file__).parent / "upstream" / "revision.txt"
 SYMBOLS = re.compile(r'([(){}*/+\-=;\[\]><,"])')

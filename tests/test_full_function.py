@@ -4,11 +4,9 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
-from full_function import (PROBE_MASS, REGIONAL_RANKING, REPAIR_ATTENTION, RANK_WEIGHT, FullFunctionClassifier, RelationAttention,
-                           RepairPairBatches, collate, encode_source, physical_lines, pool_line_scores,
-                           query_weights, window_ends)
-from context_selection import source_parser
-
+from vendor.LongVul.model import (PROBE_MASS, FullFunctionClassifier, RelationAttention,
+                                  collate, encode_source, physical_lines, window_ends)
+from vendor.LongVul.syntax import source_parser
 
 class EmbeddingEncoder(nn.Module):
     def __init__(self):
@@ -47,8 +45,8 @@ class FullFunctionTest(unittest.TestCase):
         code = "x\n" + "a" * (510 * 9 + 2) + "\ny\n"
         first, ids = self.feature(code, repair=True)
         second, _ = self.feature("x\ny\n",target=0)
-        batch = collate([first,second],context=False,repair_guidance=False)
-        model = FullFunctionClassifier(EmbeddingEncoder(),"multi_query",1.).train()
+        batch = collate([dict(first, repair=torch.zeros_like(first["repair"])), dict(second, repair=torch.zeros(len(second["mass"]), dtype=torch.bool))])
+        model = FullFunctionClassifier(EmbeddingEncoder(),1.).train()
         model.window_gradients = []
         mean = model.encode_lines(batch)
         expected = model.encoder.embed(torch.tensor(ids[2:-2])).mean(0)
@@ -76,58 +74,8 @@ class FullFunctionTest(unittest.TestCase):
         self.assertGreater(lines.grad[:2].norm().item(),0)
         self.assertGreater(relation.query.weight.grad.norm().item(),0)
 
-    def test_repair_bias_and_inference_independence(self):
-        before = query_weights(torch.zeros(4,3))
-        after = query_weights(torch.zeros(4,3),torch.tensor([True,False,False]))
-        torch.testing.assert_close(before,torch.full((4,3),1/3))
-        torch.testing.assert_close(after,torch.tensor([[.5,.25,.25]]).expand(4,-1))
-        sample, _ = self.feature("x\ny\n",repair=True)
-        model = FullFunctionClassifier(EmbeddingEncoder(),"full_function_longvul",1.3)
-        batch = collate([sample])
-        self.assertEqual(model(batch,details=True)["guided_functions"],1)
-        model.eval()
-        out = model(batch,details=True)
-        self.assertEqual(out["guided_functions"],0)
-        torch.testing.assert_close(out["probability"],model(collate([sample],repair_guidance=False))["probability"],rtol=0,atol=0)
-
-    def test_region_readout_and_pair_supervision(self):
-        values = torch.arange(8.).requires_grad_()
-        pool_line_scores(values).backward()
-        torch.testing.assert_close(values.grad, torch.tensor([.25/8]*4 + [.25/8+.75/4]*4))
-        model = FullFunctionClassifier(EmbeddingEncoder(), REGIONAL_RANKING, 1.3)
-        sources = []
-        for key,target,region in [("v",1,[0,1]),("f",0,[1]),("single",0,[])]:
-            feature, _ = self.feature("x\ny\nz\nw\n",target=target)
-            feature.update(sample_key=key, repair_key={"v":"f","f":"v"}.get(key),
-                           repair=torch.isin(torch.from_numpy(feature["line_numbers"]), torch.tensor(region)))
-            sources.append(feature)
-        batch = collate(sources, regional_ranking=True)
-        out = model(batch,details=True)
-        v,f,_ = out["line_scores"]
-        margin = pool_line_scores(v[:2],1) - f[1]
-        expected_rank = torch.nn.functional.softplus(-margin)
-        torch.testing.assert_close(out["loss"],out["loss_components"]["function_bce"]+RANK_WEIGHT*expected_rank)
-        out["loss"].backward()
-        for mask in (torch.ones_like(sources[1]["repair"]),torch.zeros_like(sources[1]["repair"])):
-            sources[1]["repair"] = mask
-            x = model(collate(sources, regional_ranking=True))
-            torch.testing.assert_close(x["loss"],x["loss_components"]["function_bce"])
-        model.eval()
-        torch.testing.assert_close(model(batch)["logits"],model(collate(sources,repair_guidance=False))["logits"])
-
-    def test_pair_batches_cover_every_function_once(self):
-        features = [dict(sample_key=str(i), target=int(i%2==0), repair_key=str(i^1) if i<10 else None,
-                         repair=torch.tensor([i<8,False])) for i in range(17)]
-        sampler = RepairPairBatches(features,8)
-        for _ in range(3):
-            batches = list(sampler)
-            self.assertEqual(list(map(len,batches)),[8,8,1])
-            self.assertEqual(sorted(i for batch in batches for i in batch),list(range(17)))
-            for v,f in sampler.pairs:
-                self.assertTrue(any(v in batch and f in batch for batch in batches))
-
     def test_repair_probe_updates_only_importance_with_both_label_directions(self):
-        model = FullFunctionClassifier(EmbeddingEncoder(), REPAIR_ATTENTION, 1.3).train()
+        model = FullFunctionClassifier(EmbeddingEncoder(), 1.3).train()
         with torch.no_grad():
             model.importance.weight.zero_()
         h = torch.randn(16, 8, requires_grad=True)
@@ -162,29 +110,12 @@ class FullFunctionTest(unittest.TestCase):
             torch.testing.assert_close(out["loss"],out["loss_components"]["function_bce"])
 
     def test_autonomous_attention_excludes_repair_and_pairs(self):
-        model = FullFunctionClassifier(EmbeddingEncoder(), REPAIR_ATTENTION, 1.).eval()
+        model = FullFunctionClassifier(EmbeddingEncoder(), 1.).eval()
         sample,_ = self.feature("x\ny\nz\n", repair=True)
-        a = collate([sample], repair_guidance=False)
-        b = collate([sample], repair_guidance=True)
+        a = collate([{k: v for k,v in sample.items() if k != "repair"}])
+        b = collate([sample])
         b["repair"] = ~b["repair"]
         first, second = model(a,details=True), model(b,details=True)
         torch.testing.assert_close(first["logits"], second["logits"],rtol=0,atol=0)
         torch.testing.assert_close(first["attention"][0].sum(),torch.tensor(1.))
         torch.testing.assert_close(first["representations"][0], first["attention"][0] @ first["line_states"][0])
-
-    def test_post_prediction_region_diagnostics(self):
-        from full_function_experiment import region_diagnostics
-        features = [self.feature("x\ny\nz\n")[0] for _ in range(2)]
-        rows = [dict(sample_key="v", target=1, diff_reliable=True, repair_key="f", lines_ground_truth=[0,1]),
-                dict(sample_key="f", target=0, diff_reliable=True, repair_key="v", lines_ground_truth=[1])]
-        predictions = [dict(sample_key=r["sample_key"],target=r["target"],prediction=r["target"],
-                            original_bpe=6,codebert_bpe=6) for r in rows]
-        scores = [torch.tensor(s).numpy() for s in ([2.,4.,1.],[8.,1.,4.])]
-        inspected, pairs = region_diagnostics(SimpleNamespace(features=features), rows, predictions, scores)
-        self.assertEqual([r["repair_bpe"] for r in inspected],[4,2])
-        self.assertTrue(pairs[0]["both_correct"])
-        self.assertAlmostEqual(pairs[0]["region_margin"],2.75)
-        rows[0]["lines_ground_truth"] = []
-        _, pairs = region_diagnostics(SimpleNamespace(features=features),rows,predictions,scores)
-        self.assertFalse(pairs[0]["both_sides_modified"])
-        self.assertIsNone(pairs[0]["region_margin"])

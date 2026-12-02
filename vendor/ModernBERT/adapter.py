@@ -2,7 +2,7 @@
 from torch import nn
 from transformers import AutoModelForSequenceClassification
 
-from window_inputs import BASELINE_WEIGHTS
+from benchmark.data import BASELINE_WEIGHTS
 
 
 class ModernBertDetector(nn.Module):

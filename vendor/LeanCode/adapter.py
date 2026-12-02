@@ -6,9 +6,9 @@ import torch
 from torch import nn
 from torch.nn.utils.rnn import pad_sequence
 
-from context_selection import source_parser
-from window_inputs import BASE
-from rgcl.model import build_model
+from vendor.LongVul.syntax import source_parser
+from benchmark.data import BASE
+from vendor.rgcl.model import CodeClassifier
 
 
 def categories(code,offsets,parser):
@@ -40,14 +40,14 @@ def categories(code,offsets,parser):
 class LeanDetector(nn.Module):
     def __init__(self):
         super().__init__()
-        self.model = build_model("codebert","plm_classifier",model_source=BASE)
+        self.model = CodeClassifier(BASE)
 
     @property
     def encoder(self):
         return self.model.encoder
 
     def forward(self,batch,*,details=False):
-        return self.model(batch["input_ids"],batch["attention_mask"],None,None,labels=batch.get("labels"))
+        return self.model(batch["input_ids"],batch["attention_mask"],labels=batch.get("labels"))
 
 
 def train_only_lexicon(teacher,rows,tokenizer):

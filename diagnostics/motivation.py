@@ -9,13 +9,13 @@ import json
 import numpy as np
 from scipy.stats import spearmanr
 
-from compaction import tokenized_batches
-from context_selection import intersects, merge, related_statements, source_parser
-from full_function import BODY_LENGTH, RELATION_TYPES, window_ends
-from paired import UNIX_BASE, load_tokenizer
-from window_inputs import DATA, DATASETS, GROUPS, ROOT, dataset_rows
-from rgcl.artifacts import write_json
-from rgcl.data import read_secvuleval
+from benchmark.data import tokenized_batches
+from vendor.LongVul.syntax import intersects, merge, related_statements, source_parser
+from vendor.LongVul.model import BODY_LENGTH, RELATION_TYPES, window_ends
+from vendor.rgcl.model import load_tokenizer
+from benchmark.data import DATA, DATASETS, GROUPS, ROOT, UNIX_BASE, dataset_rows
+from vendor.rgcl.artifacts import write_json
+from vendor.rgcl.data import read_secvuleval
 
 OUTPUT = ROOT / "results/motivation"
 SPLITS = ("train", "valid")
@@ -105,7 +105,7 @@ def analyze_row(row, code, ids, offsets, parser, native=None):
     mode, visible = visibility(edits)
     relation_rows, warning = [], None
     if edits:
-        links, warning = related_statements(code, offsets, range(len(ids)), None, parser)
+        links, warning = related_statements(code, offsets, parser)
         for kind, source, dest in sorted(links):
             if kind not in RELATION_TYPES or not (0 <= source[0] < source[1] <= len(ids)):
                 continue
