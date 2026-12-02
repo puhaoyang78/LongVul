@@ -170,7 +170,7 @@ def write_tables(datasets, directory):
                          for key,value in record["cost"].items() for stat in ("mean","sample_std")}))
     for name,rows in (("rq1",effect),("rq2",length),("cost",costs)):
         with (directory/f"{name}.csv").open("w",newline="") as stream:
-            writer = csv.DictWriter(stream,fieldnames=list(rows[0]))
+            writer = csv.DictWriter(stream,fieldnames=list(rows[0]),lineterminator="\n")
             writer.writeheader()
             writer.writerows(rows)
 

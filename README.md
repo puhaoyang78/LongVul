@@ -29,6 +29,8 @@ LongVul 对完整的 C/C++ 函数进行漏洞二分类。共享的 UniXcoder 按
 
 MegaVul 使用 C/C++ 发布版的 353,873 个原生函数。先按 CVE、修复提交、修复关系与空白归一化源码的传递连通分量划分，再使用固定种子 42 平衡类别。原生漏洞记录中的修复后源码只提供修改行标注。测试集的 1,797 个负样本均为普通函数，因此配对指标记为不适用。训练与测试均在各数据集内部进行，各数据集保留自己的成员。MegaVul Test 中，>510 BPE 有 1,392 个函数（1,018 正、374 负）；≥2,041 BPE 有 366 个（360 正、6 负）。超长组的单个负例足以显著改变 MCC，解读时需同时查看混淆矩阵。[样本分层](results/main_experiments/megavul/profile.json) [MegaVul 发布仓库](https://github.com/Icyrockton/MegaVul)
 
+本轮在查看新模型结果前选定 MegaVul，依据是现有 RGCL 划分协议、漏洞函数的同侧修复标注以及多项目测试集（259 个项目）。VulSpot 同样适合长函数研究。其发布版的 C/C++ 项目留出 Test 中，≥2,041 BPE 有 514 个正例和 1,966 个负例，对估计超长负例的误报有更强支撑。该数字来自作者的项目留出划分，不能直接与 RGCL 平衡抽样后的分母比较。[VulSpot 固定发布版](https://huggingface.co/datasets/ods01/VulSpot/tree/v2026-10-12)
+
 以完整 Valid 的最高 MCC 选择检查点，并列取首次达到的轮次。所有测试函数按固定规则 `p > 0.5` 分类；统一长度分层使用未截断的 CodeBERT 正文 BPE。P-C 表示同一修复对的两个函数都分类正确的比例，配对排序准确率单独报告。
 
 ## 复现
@@ -59,6 +61,26 @@ python -m pytest -q
 SEA 和 StagedVulBERT 的正式入口会先执行真实训练样本的 GPU 检查，再从原始预训练权重开始正式微调。LongVul 使用 16 轮、有效 batch 8、学习率 `2e-5`、10% warmup 及 BF16。各基线的独立训练设置保存在对应运行目录的 `config.json`。
 
 ## 结果与历史
+
+### MegaVul，Seed 42
+
+在同一批 3,594 个测试函数上，StagedVulBERT 的整体 MCC 最高，LongVul 在 1,392 个长函数上的 MCC 最高。LongVul 相对 StagedVulBERT 的整体和长函数 MCC 差值分别为 −0.0060 和 +0.0091。这里只测了一个随机种子。
+
+| 方法 | 整体 MCC | F1 | Precision | Recall | ROC-AUC | PR-AUC | >510 MCC | ≥2041 MCC |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| LongVul | 0.4340 | 0.7063 | 0.7327 | 0.6817 | 0.7922 | 0.8075 | 0.3629 | 0.3222 |
+| SEA | 0.4232 | 0.6572 | 0.7794 | 0.5682 | 0.7900 | 0.8099 | 0.3171 | −0.0096 |
+| StagedVulBERT | 0.4400 | 0.6917 | 0.7597 | 0.6349 | 0.7936 | 0.8116 | 0.3538 | 0.2823 |
+
+≥2041 BPE 组只有 6 个负例。LongVul、SEA 和 StagedVulBERT 分别正确识别其中 2、0 和 1 个，对 360 个正例分别检出 356、358 和 359 个。该组的 MCC 对个别预测很敏感。
+
+| 方法 | 选中轮次 / 总轮数 | 训练循环（小时） | Test 源码准备 + 推理（秒） | 训练峰值显存（GiB） |
+|---|---:|---:|---:|---:|
+| LongVul | 12 / 16 | 4.77 | 27.4 + 18.5 | 3.63 |
+| SEA | 2 / 15 | 2.67 | 9.9 + 57.8 | 10.39 |
+| StagedVulBERT | 4 / 16 | 3.83 | 69.6 + 49.3 | 11.72 |
+
+测试耗时覆盖全部 3,594 个函数，峰值为单张 RTX 4090 上 PyTorch 的已分配显存。汇总表从逐函数预测重算，包含完整长度分层和计算成本。[整体指标](results/main_experiments/megavul/comparison/rq1.csv) · [长度分层](results/main_experiments/megavul/comparison/rq2.csv) · [计算成本](results/main_experiments/megavul/comparison/cost.csv)
 
 [PrimeVul、SecVulEval 主表](results/main_experiments/repair_guided_attention/report.md) · [逐种子指标](results/main_experiments/repair_guided_attention/primevul_secvuleval_comparison.csv) · [修复区域与长度分布](results/motivation/report.md) · [第三个数据集的选择依据](results/motivation/third_dataset_survey.md)
 
