@@ -2,6 +2,91 @@
 
 PrimeVul_original 长函数漏洞检测基线。实验采用 RGCL 的原始配对划分，Train、Valid、Test 分别有 8,708、1,124、1,128 个函数。每个函数独立输入和分类。主实验使用种子 42，补充种子在相应结果中标注。使用验证集 MCC 选模（并列取最早轮）和固定判定规则 `p > 0.5`。长度按对应编码器的未截断正文 BPE 数分层。
 
+## 已完成的基线与测试结果
+
+[PrimeVul 与 SecVulEval 两张主表](results/main_experiments/repair_guided_attention/report.md#primevul-与-secvuleval-主对比)比较当前 LongVul 和六个现役基线。两个数据集各有 18 组正式基线结果及 1 组当前 LongVul 结果。[逐种子指标和预测路径](results/main_experiments/repair_guided_attention/primevul_secvuleval_comparison.csv)
+
+六个基线的实现均可从 [vendor](vendor/) 找到。SEA、StagedVulBERT、VulnScout 使用固定提交的上游子模块。其余三种方法共用训练入口 [rq_baselines.py](rq_baselines.py)：
+
+- [ModernBERT-base](vendor/ModernBERT/adapter.py) 调用 Transformers 原生序列分类模型。
+- [LeanCode](vendor/LeanCode/adapter.py) 提供 C/C++ 分类任务适配、Train 重要性统计和按预算选择 Token。
+- [XLNetVD](vendor/XLNetVD/adapter.py) 提供模型、排序损失和批采样。用于核对的[作者源码和版本](vendor/XLNetVD/upstream/)一并保存在该目录。
+
+## 全函数 LongVul 主实验
+
+当前实验使用修复引导的行注意力（`repair_guided_attention`）。沿用完整函数的 UniXcoder 编码和跨窗口语句上下文建模。单一重要性层学习每行的阅读权重，模型对行向量加权汇聚，再用函数分类头计算漏洞概率。训练时用同一批行向量将可靠同侧修改行的总权重临时提至至少 1/4。若探测使正确类概率增加，以增加量作为该函数重要性监督的权重。探测比较关闭分类头 dropout，训练 BCE 仍带 dropout。辅助梯度只更新重要性层，BCE 端到端更新全部模块。Valid 和 Test 自主预测只读取当前源码。
+
+PrimeVul_original、SecVulEval 和 CleanVul 均使用 Seed 42，从原始 UniXcoder 初始化。采用原始类别权重、16 轮、batch 8、学习率 2e-5、AdamW 和 10% warmup。每轮记录两种掩蔽对配对分差的影响、源码注意力质量、分层分类及配对指标，以完整 Valid MCC 选模。[设计依据及固定检查点干预](results/main_experiments/line_readout/report.md) · [真实超长函数 GPU 检查](results/main_experiments/repair_guided_attention_smoke.json)
+
+```bash
+export CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 OMP_NUM_THREADS=4 RAYON_NUM_THREADS=4
+PYTHON=/home/phy/miniconda3/envs/vul-detect/bin/python
+"$PYTHON" full_function_experiment.py smoke --method repair_guided_attention
+for dataset in primevul_paired secvuleval cleanvul; do
+    "$PYTHON" full_function_experiment.py "$dataset" --method repair_guided_attention --seed 42 || exit 1
+done
+"$PYTHON" rq_evaluation.py summarize-attention
+```
+
+三个 Seed 42 实验均已完成。按整体、>510、≥2041 BPE 顺序，PrimeVul 的 Test MCC 为 0.0940、0.0866、0.0549，SecVulEval 为 0.1531、0.1426、0.0862，CleanVul 为 0.0746、0.0598、0.0142。三个数据集使用统一的原始 CodeBERT 长度口径。PrimeVul 和 SecVulEval 的长函数 MCC 均超过同种子的 SEA、StagedVulBERT 与 ModernBERT。CleanVul 的长函数 MCC 与 SEA 的 0.0599 接近，低于 StagedVulBERT 的 0.0826。[正式结果与机制分析](results/main_experiments/repair_guided_attention/report.md) · [逐长度指标](results/main_experiments/repair_guided_attention/rq2.csv)
+
+### 历史修复区域排序
+
+修复区域排序（`repair_region_ranking`）复用完整函数编码和跨窗口上下文建模。共享评分头给每一行打分，函数 logit 取最高四行的均值乘 0.75，加上全部有效行的均值乘 0.25。少于四行时使用全部行。训练对每个函数计算类别加权 BCE。在具有可靠双侧实际修改行且每侧均有未修改行的配对上，使用相同评分头比较两个区域，额外加上权重 0.25 的配对排序损失。两侧共同使用较小的可用行数，上限四行。每轮每个函数参加一次 BCE。验证、测试只使用当前源码。预测保存后再关联修复标注，记录函数和区域分差。
+
+PrimeVul Seed 42 已完成。Seed 1234 在完成第 8 轮后取消，保留验证记录及检查点。其他排队训练同步取消。[已完成的历史结果](results/main_experiments/primevul_paired/repair_region_ranking/seed42/metrics.json)
+
+### 历史四查询读出
+
+共享且可训练的 UniXcoder 逐窗口读取完整原文。窗口不重叠，每个窗口最多 512 位置，优先在物理行边界切分。超长行分段编码，按同一物理行合并 Token 表示。跨窗的外围条件、变量声明和前置赋值关系由 Tree-sitter 提取，以稀疏注意力补充相关语句表示。四个独立查询各自聚合整份函数的行表示，并将四个结果拼接后分类。
+
+训练使用同一次编码产生自主聚合和修复引导聚合。有可靠修改行时，为其加上 `log(2)` 的注意力分数偏置，两个分类 BCE 按函数等权。Valid 和 Test 始终使用自主聚合。类别权重沿用固定划分的 Train 类别比例，训练为 16 轮、batch 8、学习率 `2e-5`、10% warmup、完整 Valid MCC 选模及 `p > 0.5`。PrimeVul_original 和 SecVulEval 各有两个完成的种子。其余四查询版训练和 SecVulEval 后续消融已停止。六个现役基线在 PrimeVul 与 SecVulEval 的三个种子均已完成。 [协议和诊断](results/main_experiments/report.md)
+
+PrimeVul_original、CleanVul 与 SecVulEval 的 Train/Valid 数据用于量化 Head 截断、修复区域相对大小和跨窗语法关联。[动机分析与案例](results/motivation/report.md)
+
+```bash
+export CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 OMP_NUM_THREADS=4 RAYON_NUM_THREADS=4
+PYTHON=/home/phy/miniconda3/envs/vul-detect/bin/python
+"$PYTHON" full_function_experiment.py smoke
+for seed in 42 1234; do
+    for dataset in secvuleval primevul_paired; do
+        "$PYTHON" full_function_experiment.py "$dataset" --seed "$seed"
+    done
+done
+"$PYTHON" rq_evaluation.py summarize-full-function
+```
+
+## 历史主实验 RQ1 与 RQ2
+
+LongVul 保留冻结 UniXcoder 全函数表示，用任务条件查询、四头平均和归一化最大分数融合、相对修复区域约束训练索引器。精细训练对不同的预测与修复引导视图等权，每个函数权重相同。Valid、Test 使用预测视图。使用 RGCL 的 PrimeVul_original、SecVulEval、CleanVul 三个固定划分，与六个长代码基线按原始 CodeBERT BPE 分层比较，使用种子 42、1234、123456。[协议、官方权重版本和结果](results/main_experiments/report.md)
+
+从 RGCL 同级目录的固定索引和本机原始数据读取，结果保存至 `results/main_experiments/`。PrimeVul 的 SEA、StagedVulBERT 和 VulnScout 复用已有结果，原 LongVul 与匹配 Oracle 单独作为历史对照。ModernBERT-base 接替 LongCoder。ModernBERT 和 XLNetVD 的官方权重及 `revision.txt` 分别置于 `checkpoints/main_experiments/upstream/{modernbert,xlnetvd}`。XLNetVD 的[作者参考源码](vendor/XLNetVD/upstream/)与本项目适配一起保存在 `vendor/XLNetVD/`。 [复现配置](results/main_experiments/report.md)
+
+```bash
+export CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 OMP_NUM_THREADS=4 RAYON_NUM_THREADS=4
+PYTHON=/home/phy/miniconda3/envs/vul-detect/bin/python
+"$PYTHON" rq_evaluation.py profile
+"$PYTHON" rq_longvul.py smoke
+"$PYTHON" rq_baselines.py secvuleval modernbert --profile-lengths
+for method in leancode xlnetvd; do
+    "$PYTHON" rq_baselines.py cleanvul "$method" --smoke-only
+done
+for seed in 42 1234 123456; do
+    for dataset in cleanvul secvuleval; do
+        "$PYTHON" stagedvulbert.py --dataset "$dataset" --seed "$seed"
+        "$PYTHON" window_baselines.py sea --dataset "$dataset" --seed "$seed"
+        "$PYTHON" window_baselines.py vulnscout --dataset "$dataset" --seed "$seed"
+    done
+    for dataset in primevul_paired cleanvul secvuleval; do
+        "$PYTHON" rq_longvul.py "$dataset" --seed "$seed"
+        for method in modernbert leancode xlnetvd; do
+            "$PYTHON" rq_baselines.py "$dataset" "$method" --seed "$seed"
+        done
+    done
+done
+"$PYTHON" rq_evaluation.py summarize
+```
+
 ## 预算感知索引与任务适配编码
 
 保持已验证的精细编码和融合方式，比较按 Valid 实际修改 BPE 保留率选索引检查点、预算感知排序，以及只适配粗粒度 UniXcoder 最后两层。联合监督保留 KL 权重 1.0，并以 0.1 加权排序项。适配组的匹配诊断保持精细输入不变，单独更换 Global Fusion 向量来源。[实验协议和结果](results/budget_indexing_512/report.md)

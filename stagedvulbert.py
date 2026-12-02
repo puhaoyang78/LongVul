@@ -25,15 +25,13 @@ sys.path[:0] = [str(UPSTREAM), str(RGCL)]
 from Entry.StagedBert_vul import TextDataset, convert_examples_to_features
 from Models.StagedModel_vul import Model
 from rgcl.artifacts import write_json
-from rgcl.data import prime_source_rows
 from rgcl.metrics import metrics
-from window_inputs import SEEDS, seed_path
+from window_inputs import DATASETS, SEEDS, benchmark_path, dataset_rows, seed_path
 
 REVISION = "d589175880ff99b0192f4ded54f5455951a696fe"
 RESOURCE = ROOT.parents[2] / "resource"
 BASE = RESOURCE / "codebert-base"
 MSP = RESOURCE / "StagedVulBERT/pretrain_model.bin"
-DATA = ROOT.parents[1] / "data"
 OUT = ROOT / "results/stagedvulbert"
 WEIGHTS = ROOT / "checkpoints/stagedvulbert"
 EPOCHS, MICRO, BATCH, SEED = 16, 8, 32, 42
@@ -71,10 +69,10 @@ def build(args, tok):
 
 class PrimeFunctions(TextDataset):
     """Preserve the upstream converter and masks; return only the function target."""
-    def __init__(self, split, tok, length_tok, args):
+    def __init__(self, split, tok, length_tok, args, *, dataset="primevul_paired"):
         self.args = args
         self.examples, self.metadata = [], []
-        rows = prime_source_rows(DATA, split)
+        rows = dataset_rows(dataset,split)
         for start in range(0, len(rows), 32):
             batch = rows[start:start + 32]
             raw_lengths = length_tok([r["func"] for r in batch], add_special_tokens=False,
@@ -176,8 +174,9 @@ def coverage(data):
                 functions_with_empty_segment=sum(r["empty_segments"]>0 for r in rows))
 
 
-def run(smoke_only, seed=SEED):
-    out,weights = seed_path(OUT,seed),seed_path(WEIGHTS,seed)
+def run(smoke_only, seed=SEED, *, dataset="primevul_paired"):
+    out,weights = (seed_path(OUT,seed),seed_path(WEIGHTS,seed)) if dataset=="primevul_paired" else tuple(
+        benchmark_path(tree,dataset,"stagedvulbert",seed) for tree in ("results","checkpoints"))
     args = SimpleNamespace(block_size=512, seg_num=4, device=torch.device("cuda:0"))
     if torch.cuda.device_count() != 1 or "4090" not in torch.cuda.get_device_name():
         raise ValueError("select a single RTX 4090")
@@ -196,7 +195,7 @@ def run(smoke_only, seed=SEED):
     write_json(out / "initialization.json", audit)
     print("Verified MSP tensors:", len(audit["matched"]), flush=True)
     start = perf_counter()
-    train = PrimeFunctions("train", tok, length_tok, args)
+    train = PrimeFunctions("train",tok,length_tok,args,dataset=dataset)
     train_prep = perf_counter()-start
     smoke_result = smoke(model, train)
     write_json(out / "smoke.json", smoke_result)
@@ -208,7 +207,7 @@ def run(smoke_only, seed=SEED):
     set_seed(seed)
     model, _ = build(args, tok)
     start = perf_counter()
-    valid = PrimeFunctions("valid", tok, length_tok, args)
+    valid = PrimeFunctions("valid",tok,length_tok,args,dataset=dataset)
     valid_prep = perf_counter()-start
     loader = DataLoader(train, shuffle=True, batch_size=MICRO)
     steps = math.ceil(len(train)/BATCH)
@@ -221,6 +220,8 @@ def run(smoke_only, seed=SEED):
                selection="highest full validation MCC, earliest tie", loss="official two-class cross entropy",
                torch=torch.__version__, cuda=torch.version.cuda, gpu=torch.cuda.get_device_name(),
                transformers=transformers.__version__, python=platform.python_version(), host=platform.node())
+    if dataset!="primevul_paired":
+        cfg["dataset"] = dataset
     write_json(out / "config.json", cfg)
     history, best = [], -math.inf
     for epoch in range(1, EPOCHS+1):
@@ -262,7 +263,7 @@ def run(smoke_only, seed=SEED):
     selected = max(history, key=lambda r:r["validation"]["mcc"])
     model.load_state_dict(torch.load(weights / "best.pt", map_location="cpu", weights_only=True), strict=True)
     start = perf_counter()
-    test = PrimeFunctions("test", tok, length_tok, args)
+    test = PrimeFunctions("test",tok,length_tok,args,dataset=dataset)
     test_prep = perf_counter()-start
     result = dict(selected_epoch=selected["epoch"], training_seconds=sum(r["seconds"] for r in history),
                   preparation_seconds=dict(train=train_prep, valid=valid_prep, test=test_prep),
@@ -279,5 +280,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--smoke-only", action="store_true")
     parser.add_argument("--seed",type=int,choices=SEEDS,default=SEED)
+    parser.add_argument("--dataset",choices=DATASETS,default="primevul_paired")
     args = parser.parse_args()
-    run(args.smoke_only,args.seed)
+    run(args.smoke_only,args.seed,dataset=args.dataset)

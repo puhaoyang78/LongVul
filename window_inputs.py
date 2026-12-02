@@ -12,9 +12,10 @@ ROOT = Path(__file__).resolve().parent
 DATA = ROOT.parents[1] / "data"
 BASE = ROOT.parents[2] / "resource/codebert-base"
 UPSTREAM = ROOT / "vendor"
+BASELINE_WEIGHTS = ROOT / "checkpoints/main_experiments/upstream"
 sys.path.insert(0, str(ROOT.parent / "RGCL"))
-from rgcl.data import prime_source_rows
-from rgcl.config import SEEDS
+from rgcl.data import load_rows, prime_source_rows
+from rgcl.config import DATASETS, SEEDS
 from rgcl.metrics import metrics
 
 sys.path.insert(0, str(UPSTREAM / "SEA"))
@@ -35,6 +36,24 @@ COUNTERS = ("observations", "covered_bpe_total", "fully_covered_observations",
 
 def seed_path(path, seed):
     return path if seed == SEEDS[0] else path / f"seed{seed}"
+
+
+def dataset_rows(dataset, split, *, with_diff=False):
+    if dataset == "primevul_paired" and not with_diff:
+        return prime_source_rows(DATA, split)
+    rows = load_rows(DATA,ROOT.parent/"RGCL"/"data"/"prepared",dataset,split,with_diff=with_diff)
+    if dataset=="primevul_paired":
+        for i in range(0,len(rows),2):
+            vulnerable,repaired = rows[i:i+2]
+            if vulnerable["target"]!=1 or repaired["target"]!=0 or vulnerable["pair_key"]!=repaired["pair_key"]:
+                raise ValueError("PrimeVul pair order differs from the prepared release")
+            vulnerable.update(diff_reliable=True,repair_key=repaired["sample_key"])
+            repaired.update(diff_reliable=True,repair_key=vulnerable["sample_key"])
+    return [dict(row,idx=i) for i,row in enumerate(rows)]
+
+
+def benchmark_path(tree, dataset, method, seed):
+    return ROOT/tree/"main_experiments"/dataset/method/f"seed{seed}"
 
 
 def sea_input(tokenizer, ids):
@@ -69,11 +88,11 @@ def covered_length(spans):
 
 
 class WindowData:
-    def __init__(self, method, split, tokenizer):
+    def __init__(self, method, split, tokenizer, *, dataset="primevul_paired"):
         self.method = method
         self.split = split
         self.examples, self.metadata = [], []
-        rows = prime_source_rows(DATA, split)
+        rows = dataset_rows(dataset,split)
         self.targets = torch.tensor([r["target"] for r in rows])
         for start in range(0, len(rows), 48):
             batch = rows[start:start + 48]

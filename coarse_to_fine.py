@@ -34,7 +34,7 @@ from repair_oracle import EDIT_TYPES, GAP_TYPES, grouped_edit_retention, overlap
 from rgcl.artifacts import read_json, write_json
 from rgcl.config import SEEDS
 from rgcl.metrics import metrics, paired_metrics
-from window_inputs import GROUPS
+from window_inputs import DATASETS, GROUPS, dataset_rows
 
 RESULTS = ROOT / "results" / "coarse_to_fine_center_512"
 WEIGHTS = ROOT / "checkpoints" / RESULTS.name
@@ -62,9 +62,9 @@ class SourceSplit:
     token_features: torch.Tensor | None = None
 
 
-def source_inputs(split,tokenizer):
+def source_inputs(split,tokenizer,*,dataset="primevul_paired"):
     started = perf_counter()
-    rows = prime_source_rows(DATA,split)
+    rows = dataset_rows(dataset,split)
     sources = load_sources(rows,tokenizer)
     windows = [encoder_window_ends(s) for s in sources]
     return rows,sources,windows,perf_counter()-started
@@ -86,8 +86,8 @@ def cuts_for(sources, syntax, aligned):
                 block_ends(len(source.ids),(),(),BLOCK,False) for source in sources]
 
 
-def load_split(split,tokenizer,*,aligned=False,encoder=None,token_features=False):
-    rows,sources,windows,source_time = source_inputs(split,tokenizer)
+def load_split(split,tokenizer,*,aligned=False,encoder=None,token_features=False,dataset="primevul_paired"):
+    rows,sources,windows,source_time = source_inputs(split,tokenizer,dataset=dataset)
     syntax,syntax_time = None,0.
     if encoder is not None:
         if aligned:
@@ -101,6 +101,8 @@ def load_split(split,tokenizer,*,aligned=False,encoder=None,token_features=False
         return SourceSplit(rows,sources,windows,ends,vectors,encoding,source_time,syntax_time,syntax=syntax,
                            aligned=aligned,token_features=states)
 
+    if dataset!="primevul_paired":
+        raise ValueError("Other data releases require encoding from their own inputs")
     members = [r["sample_key"] for r in rows]
     tokens = torch.from_numpy(np.concatenate([s.ids for s in sources]))
     started = perf_counter()
@@ -142,7 +144,7 @@ def source_identity(split):
                                      split.ends[::2],split.ends[1::2],strict=True)]
 
 
-def score_coarse(model, split, fusion, *, probabilities=None):
+def score_coarse(model, split, fusion, *, probabilities=None, head_scores=None):
     model.eval()
     token_features = split.token_features if model.indexer.matching != "block" else None
     loader = DataLoader(BlockData(split.rows,split.ends,split.vectors,token_features=token_features),
@@ -154,12 +156,15 @@ def score_coarse(model, split, fusion, *, probabilities=None):
     key = {"original":"coarse","global":"global_state","weighted":"weighted"}[fusion]
     with torch.no_grad():
         for batch in loader:
-            out = model(to_gpu(batch),details=True)
+            out = model(to_gpu(batch),details=True,inspect=head_scores is not None)
             features.append(out[key].cpu())
             counts = batch["valid"].sum(1).tolist()
             ranking.extend(row[:n].numpy().copy() for n,row in zip(counts,out["importance"].cpu(),strict=True))
             if probabilities is not None:
                 probabilities.extend(out["probability"].cpu().tolist())
+            if head_scores is not None:
+                head_scores.extend(row[:,:n].numpy().copy() for n,row in
+                                   zip(counts,out["head_importance"].cpu(),strict=True))
     return torch.cat(features),ranking,dict(seconds=perf_counter()-started,
                                             peak_allocated_bytes=torch.cuda.max_memory_allocated())
 
@@ -191,12 +196,14 @@ def fitted(config, selected, history, nvalid):
                 one_class_valid_epochs=sum(row["validation"]["tp"]+row["validation"]["fp"] in (0,nvalid) for row in history))
 
 
-def fit_repair_indexer(train,valid,seed,method,root,weights,*,matching="block"):
+def fit_repair_indexer(train,valid,seed,method,root,weights,*,matching="block",annotations=None,
+                       dataset="primevul_paired",relative_repair=False):
     width = train.vectors.shape[-1]
     if (root/method/"fit.json").is_file():
         return read_json(root/method/"fit.json")
-    labels = [repair_block_distribution(source,ends,edits)
-              for source,ends,edits in zip(train.sources,train.ends,paired_annotations(train.sources),strict=True)]
+    edits = paired_annotations(train.sources) if annotations is None else annotations
+    labels = [repair_block_distribution(source,ends,edit)
+              for source,ends,edit in zip(train.sources,train.ends,edits,strict=True)]
     for name,supervision,weight,token_match in (
         ("global","global",0.,"block"), (method,"joint",REPAIR_INDEX_WEIGHT,matching)
     ):
@@ -211,13 +218,23 @@ def fit_repair_indexer(train,valid,seed,method,root,weights,*,matching="block"):
                       matching=token_match,supervision=supervision,repair_weight=weight,
                       precision="FP32 on cached FP16 states",initialization="fresh seeded weights",
                       loss="function BCE + labeled function mean KL" if weight else "function BCE")
+        if dataset!="primevul_paired" or relative_repair:
+            config.update(dataset=dataset,split_functions=dict(zip(("train","valid","test"),DATASETS[dataset],strict=True)))
+        regional = bool(relative_repair and weight)
+        if regional:
+            config.update(query="zero-initialized independent task vectors + function query",
+                          head_reduction="equal mean and normalized max",loss="BCE + relative repair margin",
+                          repair_margin=2.)
         set_seed(seed)
-        model = CoarseClassifier(width,supervision,weight,matching=token_match)
+        model = CoarseClassifier(width,supervision,weight,matching=token_match,relative_repair=regional)
         if weight:
             config["initialization"] = "fresh Q/K; auxiliary head from newly trained same-seed global fit"
             update = model.load_state_dict(torch.load(weights/"global"/"best.pt",weights_only=True,map_location="cpu"),
                                            strict=False)
-            if set(update.missing_keys)!={"indexer.query.weight","indexer.key.weight"} or update.unexpected_keys:
+            missing = {"indexer.query.weight","indexer.key.weight"}
+            if regional:
+                missing.add("indexer.task_query")
+            if set(update.missing_keys)!=missing or update.unexpected_keys:
                 raise ValueError("Newly trained auxiliary head did not match the joint model")
         best,history = fit_classifier(model.cuda(),data,validation,location,area,config,collator=collate_blocks)
         write_json(area/"fit.json",fitted(config,best,history,len(validation)))
@@ -637,16 +654,16 @@ def fine_classifier(tokenizer,config):
     return FusionClassifier(pretrained,config["fusion"],relation_attention=relation_attention).cuda()
 
 
-def oracle_block_scores(split):
+def oracle_block_scores(split,annotations=None):
     """Score each function using its own side of the paired repair. Diagnostics only."""
-    edits = paired_annotations(split.sources)
+    edits = paired_annotations(split.sources) if annotations is None else annotations
     return [repair_block_distribution(source,ends,annotation).numpy()
             for source,ends,annotation in zip(split.sources,split.ends,edits,strict=True)]
 
 
-def prepare_fine_inputs(split,index,tokenizer,config,*,uniform=False,global_vectors=None):
+def prepare_fine_inputs(split,index,tokenizer,config,*,uniform=False,global_vectors=None,head_scores=None):
     fusion = config["fusion"]
-    features,ranks,scoring = score_coarse(index,split,"global" if fusion=="none" else fusion)
+    features,ranks,scoring = score_coarse(index,split,"global" if fusion=="none" else fusion,head_scores=head_scores)
     if global_vectors is not None:
         started = perf_counter()
         loader = DataLoader(BlockData(split.rows,split.ends,global_vectors),
@@ -666,7 +683,7 @@ def prepare_fine_inputs(split,index,tokenizer,config,*,uniform=False,global_vect
 
 
 def fit_frozen_fine(tokenizer,index,config,area,weights,*,uniform=False,cached=None,prepared=None,
-                    coarse_encoder=None,pretrained_global=False):
+                    coarse_encoder=None,pretrained_global=False,posthoc=None):
     method,seed = config["method"],config["seed"]
     aligned = config["block_layout"] == "statement32"
     path = area/"metrics.json"
@@ -680,6 +697,7 @@ def fit_frozen_fine(tokenizer,index,config,area,weights,*,uniform=False,cached=N
     datasets, stages = {}, {}
     relation_attention = config.get("relation_attention",False)
     privileged = config.get("privileged_retrieval",False)
+    dataset = config.get("dataset","primevul_paired")
     for name in ("train","valid"):
         split = cached[name] if cached is not None else load_split(name,tokenizer,aligned=aligned)
         if prepared is None:
@@ -703,11 +721,18 @@ def fit_frozen_fine(tokenizer,index,config,area,weights,*,uniform=False,cached=N
     del datasets
     result = fitted(config,best,history,len(data))
     result.update(preparation=stages,split={})
+
+    def evaluate_fold(split,data,scores,ranks,name,scoring,packing,fine,elapsed=None):
+        if dataset!="primevul_paired" or posthoc is not None:
+            from rq_evaluation import evaluate_longvul
+            return evaluate_longvul(split,data,scores,area,name,scoring,packing,fine,elapsed)
+        return evaluate(split,data,scores,ranks,area,name,control=zero_control(split,ranks),
+                        coarse_cost=scoring,packing_seconds=packing,fine_cost=fine,pipeline_seconds=elapsed,
+                        privileged_retrieval=privileged)
+
     split,data,ranks,scoring,seconds = validation
     scores,fine = predict_fine(model,data)
-    result["split"]["valid"] = evaluate(split,data,scores,ranks,area,"valid",control=zero_control(split,ranks),
-                                       coarse_cost=scoring,packing_seconds=seconds,fine_cost=fine,
-                                       privileged_retrieval=privileged)
+    result["split"]["valid"] = evaluate_fold(split,data,scores,ranks,"valid",scoring,seconds,fine)
     if result["validation"] != result["split"]["valid"]["unixcoder"]["groups"]["overall"]:
         raise ValueError("Reloaded weights did not reproduce the selected Valid checkpoint")
 
@@ -716,7 +741,7 @@ def fit_frozen_fine(tokenizer,index,config,area,weights,*,uniform=False,cached=N
     torch.cuda.synchronize()
     started = perf_counter()
     split = load_split("test",tokenizer,aligned=aligned,encoder=encoder,
-                       token_features=index.indexer.matching != "block")
+                       token_features=index.indexer.matching != "block",dataset=dataset)
     global_vectors,fusion_encoding = (None,None) if fusion_encoder is None else encode_blocks(
         fusion_encoder,split.sources,tokenizer,split.windows,split.ends)
     data,ranks,scoring,seconds = prepare_fine_inputs(split,index,tokenizer,config,uniform=uniform,
@@ -726,9 +751,13 @@ def fit_frozen_fine(tokenizer,index,config,area,weights,*,uniform=False,cached=N
     scores,fine = predict_fine(model,data)
     elapsed = perf_counter()-started
     del encoder,fusion_encoder
-    result["split"]["test"] = evaluate(split,data,scores,ranks,area,"test",control=zero_control(split,ranks),
-                                      coarse_cost=scoring,packing_seconds=seconds,fine_cost=fine,pipeline_seconds=elapsed,
-                                      privileged_retrieval=privileged)
+    result["split"]["test"] = evaluate_fold(split,data,scores,ranks,"test",scoring,seconds,fine,elapsed)
+    if posthoc is not None:
+        heads = []
+        _,audit_ranks,_ = score_coarse(index,split,"global",head_scores=heads)
+        for before,after in zip(ranks,audit_ranks,strict=True):
+            np.testing.assert_array_equal(before,after)
+        result["split"]["test"]["repair_diagnostics"] = posthoc(split,data,scores,ranks,heads)
     write_json(path,result)
     print(method,"complete",seed,"epoch",best["epoch"],"Test MCC",
           result["split"]["test"]["unixcoder"]["groups"]["overall"]["mcc"],flush=True)

@@ -12,7 +12,7 @@ from torch.utils.data import DataLoader, WeightedRandomSampler
 from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warmup, set_seed
 import transformers
 
-from window_inputs import (BASE, ROOT, UPSTREAM, SCOUT_LENGTH, SCOUT_OVERLAP, SEA_LENGTH, SEA_STEP,
+from window_inputs import (BASE, ROOT, UPSTREAM, DATASETS, SCOUT_LENGTH, SCOUT_OVERLAP, SEA_LENGTH, SEA_STEP, benchmark_path,
                            SEA_TRAIN_WINDOWS, SEA_WIDTH, SEEDS, WindowData, coverage, grouped_metrics, save_rows, seed_path)
 from rgcl.artifacts import write_json
 from rgcl.metrics import metrics
@@ -194,9 +194,9 @@ def cached_scores(model, features):
     return torch.cat([model(block.cuda()).sigmoid().cpu() for block in features.split(SCOUT_BATCH)])
 
 
-def run(method, smoke_only, seed=SEED):
-    root = seed_path(ROOT / "results" / method,seed)
-    weights = seed_path(ROOT / "checkpoints" / method,seed)
+def run(method, smoke_only, seed=SEED, *, dataset="primevul_paired"):
+    root,weights = [seed_path(ROOT/tree/method,seed) if dataset=="primevul_paired" else benchmark_path(
+        tree,dataset,method,seed) for tree in ("results","checkpoints")]
     if not smoke_only and (root / "metrics.json").exists():
         raise FileExistsError(f"completed result already exists in {root}")
     if torch.cuda.device_count() != 1 or "4090" not in torch.cuda.get_device_name():
@@ -213,14 +213,13 @@ def run(method, smoke_only, seed=SEED):
     tokenizer = AutoTokenizer.from_pretrained(BASE, local_files_only=True, use_fast=True)
     prep = {}
     start = perf_counter()
-    train = WindowData(method, "train", tokenizer)
+    train = WindowData(method,"train",tokenizer,dataset=dataset)
     prep["train"] = perf_counter()-start
     print(method, "Train prepared", len(train), round(prep["train"], 2), "seconds", flush=True)
     class_counts = train.targets.bincount(minlength=2)
     if scout:
         from Experiment.losses import AdaptiveWeightedFocalLoss
 
-        # RGCL validates a balanced 1:1 label ratio for all official splits.
         ratio = (class_counts[0] / class_counts[1]).item()
         criterion = AdaptiveWeightedFocalLoss(train_ratio=ratio, valid_ratio=1, test_ratio=1)
     else:
@@ -241,7 +240,7 @@ def run(method, smoke_only, seed=SEED):
         model = LongCodeModel(method).cuda()
 
     start = perf_counter()
-    valid = WindowData(method, "valid", tokenizer)
+    valid = WindowData(method,"valid",tokenizer,dataset=dataset)
     prep["valid"] = perf_counter()-start
     batch = SCOUT_BATCH if scout else SEA_BATCH
     epochs = SCOUT_EPOCHS if scout else SEA_EPOCHS
@@ -250,7 +249,8 @@ def run(method, smoke_only, seed=SEED):
                   train_window_batch=0 if scout else SEA_TRAIN_LIMIT, max_train_windows_per_function=None if scout else SEA_TRAIN_WINDOWS,
                   window_length=SCOUT_LENGTH if scout else SEA_WIDTH, stride=SCOUT_OVERLAP if scout else SEA_STEP,
                   stride_type="tokenizer overlap" if scout else "window advance", input_length=SCOUT_LENGTH if scout else SEA_LENGTH,
-                  frozen_encoder=scout, base=str(BASE), loss="adaptive focal, alpha=.5 gamma=2" if scout else "function BCE",
+                  frozen_encoder=scout, base=str(BASE),
+                  loss=f"adaptive focal, alpha={1/(1+1/ratio):.6g} gamma=2" if scout else "function BCE",
                   optimizer="Adam" if scout else "Transformers AdamW", lr=1e-4 if scout else 2e-5,
                   eps=1e-8, weight_decay=1e-5 if scout else 0., clip_norm=None if scout else 1.,
                   schedule="cosine, eta_min=1e-6" if scout else "linear, 10 warmup updates",
@@ -259,6 +259,8 @@ def run(method, smoke_only, seed=SEED):
                   selection="full validation MCC, earliest tie", precision="FP32 SDPA",
                   torch=torch.__version__, transformers=transformers.__version__, python=platform.python_version(),
                   host=platform.node(), gpu=torch.cuda.get_device_name(), cuda=torch.version.cuda)
+    if dataset!="primevul_paired":
+        config["dataset"] = dataset
     write_json(root / "config.json", config)
     extracted, train_cache, valid_cache = {}, None, None
     train_counters, train_calls = train.empty_counters(), 0
@@ -324,7 +326,7 @@ def run(method, smoke_only, seed=SEED):
                   feature_extraction=extracted, preparation_seconds=prep,
                   train_coverage=coverage(train, train_counters, train_calls), split={})
     start = perf_counter()
-    test = WindowData(method, "test", tokenizer)
+    test = WindowData(method,"test",tokenizer,dataset=dataset)
     prep["test"] = perf_counter()-start
     for data in (valid, test):
         scores, counters, calls, seconds, peak = evaluate(model, data)
@@ -344,5 +346,6 @@ if __name__ == "__main__":
     parser.add_argument("method", choices=REVISIONS)
     parser.add_argument("--smoke-only", action="store_true")
     parser.add_argument("--seed",type=int,choices=SEEDS,default=SEED)
+    parser.add_argument("--dataset",choices=DATASETS,default="primevul_paired")
     args = parser.parse_args()
-    run(args.method,args.smoke_only,args.seed)
+    run(args.method,args.smoke_only,args.seed,dataset=args.dataset)

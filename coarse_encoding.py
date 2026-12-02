@@ -16,6 +16,7 @@ from context_selection import merge
 from locator_quality import context_encoder_batches, whole_windows
 from repair_oracle import EDIT_TYPES, GAP_TYPES, compact_edits
 from relation_attention import RELATION_TYPES, additive_relation_mask, relation_bits
+from rgcl.model import Detector
 
 BLOCK = 32
 QUERY_HEADS = 4
@@ -156,16 +157,26 @@ def global_pool(blocks, valid):
 
 
 class ContextIndexer(nn.Module):
-    def __init__(self, width, matching="block"):
+    def __init__(self, width, matching="block", *, task_conditioned=False):
         super().__init__()
         if matching not in ("block","token_mean","token_logmeanexp"):
             raise ValueError(f"Unknown matching mode {matching}")
         self.matching = matching
         self.query = nn.Linear(2*width, QUERY_HEADS*INDEX_WIDTH, bias=False)
         self.key = nn.Linear(width, INDEX_WIDTH, bias=False)
+        self.task_query = nn.Parameter(torch.zeros(QUERY_HEADS,INDEX_WIDTH)) if task_conditioned else None
+
+    def combine_heads(self, heads):
+        average = heads.mean(1)
+        if self.task_query is None:
+            return average
+        maximum = heads.amax(1)
+        return .5*(average+maximum/maximum.sum(-1,keepdim=True))
 
     def forward(self, blocks, valid, global_state, *, per_head=False, token_batch=None):
         query = self.query(F.layer_norm(global_state, (global_state.shape[-1],))).reshape(-1, QUERY_HEADS, INDEX_WIDTH)
+        if self.task_query is not None:
+            query = query+self.task_query
         if self.matching == "block":
             key = self.key(F.layer_norm(blocks, (blocks.shape[-1],)))
             score = torch.bmm(query, key.transpose(1,2))/math.sqrt(INDEX_WIDTH)
@@ -182,12 +193,12 @@ class ContextIndexer(nn.Module):
             score[valid] = pooled
             score = score.transpose(1,2)
         heads = score.masked_fill(~valid[:, None, :], -torch.inf).softmax(-1)
-        return heads if per_head else heads.mean(1)
+        return heads if per_head else self.combine_heads(heads)
 
 
 class CoarseClassifier(nn.Module):
     def __init__(self, width, supervision, repair_weight=0., *, bypass=True, matching="block",
-                 ranking_budget=None, ranking_weight=0.):
+                 ranking_budget=None, ranking_weight=0., relative_repair=False):
         super().__init__()
         self.width = width
         self.supervision = supervision
@@ -195,10 +206,11 @@ class CoarseClassifier(nn.Module):
         self.bypass = bypass
         self.ranking_budget = ranking_budget
         self.ranking_weight = ranking_weight
+        self.relative_repair = relative_repair
         inputs = 3*width if bypass else width
         self.representation = nn.Sequential(nn.LayerNorm(inputs), nn.Linear(inputs,width), nn.Tanh())
         self.head = nn.Sequential(nn.Dropout(.1), nn.Linear(width,1))
-        self.indexer = None if supervision == "global" else ContextIndexer(width,matching)
+        self.indexer = None if supervision=="global" else ContextIndexer(width,matching,task_conditioned=relative_repair)
 
     def auxiliary(self, g, z):
         features = torch.cat((g,z),dim=-1) if self.bypass else z
@@ -212,7 +224,7 @@ class CoarseClassifier(nn.Module):
             z = g[:, :self.width]
         else:
             scores = self.indexer(blocks, valid, g, per_head=inspect, token_batch=batch)
-            p = scores.mean(1) if inspect else scores
+            p = self.indexer.combine_heads(scores) if inspect else scores
             pooling = p.detach() if self.supervision == "repair" else p
             z = torch.bmm(pooling[:, None, :], blocks).squeeze(1)
         coarse,logits = self.auxiliary(g,z)
@@ -228,9 +240,13 @@ class CoarseClassifier(nn.Module):
             bce = F.binary_cross_entropy_with_logits(logits, batch["labels"].float())
             loss, parts = bce, dict(train_bce=bce)
             if self.repair_weight:
-                kl = repair_kl(p,batch["repair"])
-                parts["train_repair_kl"] = kl
-                loss = loss+self.repair_weight*kl
+                if self.relative_repair:
+                    repair,_ = Detector.soft_regional_loss(p,valid.float(),batch["repair"]>0)
+                    parts["train_relative_repair"] = repair
+                else:
+                    repair = repair_kl(p,batch["repair"])
+                    parts["train_repair_kl"] = repair
+                loss = loss+self.repair_weight*repair
             if self.ranking_weight:
                 ranking = budget_ranking_loss(p,batch["repair"],batch["body_lengths"],self.ranking_budget)
                 parts["train_repair_ranking"] = ranking
@@ -269,8 +285,13 @@ def budget_ranking_loss(probabilities, repair, body_lengths, context_budget):
 
 
 def collate_fine(examples):
-    batch = collate(examples)
-    batch["coarse"] = torch.stack([ex["coarse"] for ex in examples])
+    owners = [i for i,ex in enumerate(examples) if "repair_view" in ex]
+    views = [*examples,*(examples[i]["repair_view"] for i in owners)]
+    batch = collate(views)
+    batch["coarse"] = torch.stack([ex["coarse"] for ex in views])
+    if owners:
+        batch["repair_owners"] = torch.tensor(owners)
+        batch["labels"] = batch["labels"][:len(examples)]
     return batch
 
 
@@ -314,5 +335,12 @@ class FusionClassifier(nn.Module):
         if details:
             output.update(cls=cls,fusion_residual=residual)
         if "labels" in batch:
-            output["loss"] = F.binary_cross_entropy_with_logits(logits, batch["labels"].float())
+            labels = batch["labels"].float()
+            if "repair_owners" in batch:
+                owners = batch["repair_owners"]
+                losses = F.binary_cross_entropy_with_logits(logits,torch.cat((labels,labels[owners])),reduction="none")
+                predicted,repair = losses.split((len(labels),len(owners)))
+                output["loss"] = predicted.index_add(0,owners,(repair-predicted[owners])*.5).mean()
+            else:
+                output["loss"] = F.binary_cross_entropy_with_logits(logits,labels)
         return output

@@ -75,7 +75,7 @@ def train_epoch(model, loader, optimizer, scheduler, *, bf16=False):
     losses, gradients = [], []
     components = {}
     selector = list(model.conv.parameters()) + list(model.scorer.parameters()) if getattr(model, "scorer", None) is not None else []
-    accumulation = BATCH_SIZE // loader.batch_size
+    accumulation = BATCH_SIZE // (loader.batch_size or loader.batch_sampler.batch_size)
     for i, batch in enumerate(loader):
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):
             report = model(to_gpu(batch, labels=True))
@@ -386,13 +386,16 @@ def measure_data(split, tokenizer, method, *, analyze=False):
 
 
 def fit_classifier(model, train, valid, weights, root, config, *, micro_batch=BATCH_SIZE, bf16=False, collator=collate,
-                   epochs=EPOCHS, stop_after=None, before_epoch=None, after_epoch=None, validate=None):
+                   epochs=EPOCHS, stop_after=None, before_epoch=None, after_epoch=None, validate=None,
+                   optimizer_factory=None, batch_sampler=None, eval_bf16=None, validation_readout=None):
     if micro_batch <= 0 or BATCH_SIZE % micro_batch:
         raise ValueError("Micro-batch must divide the effective batch size")
     weights.mkdir(parents=True, exist_ok=True)
-    train_loader = DataLoader(train, batch_size=micro_batch, shuffle=True, collate_fn=collator)
+    train_loader = (DataLoader(train,batch_size=micro_batch,shuffle=True,collate_fn=collator) if batch_sampler is None
+                    else DataLoader(train,batch_sampler=batch_sampler,collate_fn=collator))
     valid_loader = DataLoader(valid, batch_size=micro_batch, collate_fn=collator)
-    optimizer = AdamW(model.parameters(), lr=LEARNING_RATE, eps=ADAM_EPSILON)
+    optimizer = (AdamW(model.parameters(),lr=LEARNING_RATE,eps=ADAM_EPSILON) if optimizer_factory is None
+                 else optimizer_factory(model))
     per_epoch = math.ceil(len(train) / BATCH_SIZE)
     steps = per_epoch * epochs
     schedule = get_linear_schedule_with_warmup(optimizer, steps*WARMUP_FRACTION, steps)
@@ -417,8 +420,11 @@ def fit_classifier(model, train, valid, weights, root, config, *, micro_batch=BA
         train_stats = train_epoch(model, train_loader, optimizer, schedule, bf16=bf16)
         seconds, peak = perf_counter()-start, torch.cuda.max_memory_allocated()
         start = perf_counter()
-        if validate is None:
-            scores, _ = predict(model, valid_loader, bf16=bf16)
+        if validation_readout is not None:
+            scores, report = validation_readout(model, valid_loader)
+            retrieval = {"validation_readout": report}
+        elif validate is None:
+            scores, _ = predict(model,valid_loader,bf16=bf16 if eval_bf16 is None else eval_bf16)
             retrieval = {}
         else:
             scores, report = validate(model)
