@@ -54,7 +54,11 @@ python -m vendor.LongVul.train megavul --smoke
 python -m vendor.LongVul.train megavul --seed 42
 python -m vendor.window_classifiers sea --dataset megavul --seed 42
 python -m vendor.stagedvulbert --dataset megavul --seed 42
-python -m benchmark.evaluation summarize megavul --methods repair_guided_attention sea stagedvulbert --seeds 42
+python -m vendor.window_classifiers vulnscout --dataset megavul --seed 42
+python -m vendor.sequence_classifiers megavul modernbert --seed 42
+python -m vendor.sequence_classifiers megavul leancode --seed 42
+python -m vendor.sequence_classifiers megavul xlnetvd --seed 42
+python -m benchmark.evaluation summarize megavul --seeds 42
 python -m pytest -q
 ```
 
@@ -64,23 +68,31 @@ SEA 和 StagedVulBERT 的正式入口会先执行真实训练样本的 GPU 检�
 
 ### MegaVul，Seed 42
 
-在同一批 3,594 个测试函数上，StagedVulBERT 的整体 MCC 最高，LongVul 在 1,392 个长函数上的 MCC 最高。LongVul 相对 StagedVulBERT 的整体和长函数 MCC 差值分别为 −0.0060 和 +0.0091。这里只测了一个随机种子。
+七种方法在同一批 3,594 个测试函数上评测。StagedVulBERT 的整体 MCC 最高。ModernBERT 在 1,392 个 >510 BPE 的函数上 MCC 最高，比 LongVul 高 0.0234。LongVul 的整体 F1 和 Recall 最高。本节报告单种子结果。
 
 | 方法 | 整体 MCC | F1 | Precision | Recall | ROC-AUC | PR-AUC | >510 MCC | ≥2041 MCC |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | LongVul | 0.4340 | 0.7063 | 0.7327 | 0.6817 | 0.7922 | 0.8075 | 0.3629 | 0.3222 |
 | SEA | 0.4232 | 0.6572 | 0.7794 | 0.5682 | 0.7900 | 0.8099 | 0.3171 | −0.0096 |
+| ModernBERT | 0.4374 | 0.6419 | 0.8156 | 0.5292 | 0.7904 | 0.8111 | 0.3863 | 0.2823 |
+| LeanCode | 0.4153 | 0.6320 | 0.7968 | 0.5237 | 0.7798 | 0.8020 | 0.3124 | 0.1934 |
 | StagedVulBERT | 0.4400 | 0.6917 | 0.7597 | 0.6349 | 0.7936 | 0.8116 | 0.3538 | 0.2823 |
+| VulnScout | 0.3673 | 0.6639 | 0.7053 | 0.6272 | 0.7586 | 0.7747 | 0.1623 | −0.0117 |
+| XLNetVD | 0.4056 | 0.6854 | 0.7250 | 0.6500 | 0.7736 | 0.7721 | 0.2671 | 0.0668 |
 
-≥2041 BPE 组只有 6 个负例。LongVul、SEA 和 StagedVulBERT 分别正确识别其中 2、0 和 1 个，对 360 个正例分别检出 356、358 和 359 个。该组的 MCC 对个别预测很敏感。
+≥2041 BPE 组有 360 个正例和 6 个负例。各方法正确识别了 0 至 2 个负例，单个负例即可显著改变 MCC。
 
-| 方法 | 选中轮次 / 总轮数 | 训练循环（小时） | Test 源码准备 + 推理（秒） | 训练峰值显存（GiB） |
+| 方法 | 选中轮次 / 运行轮数 | 训练耗时（小时） | Test 源码准备与推理（秒） | 训练峰值显存（GiB） |
 |---|---:|---:|---:|---:|
-| LongVul | 12 / 16 | 4.77 | 27.4 + 18.5 | 3.63 |
-| SEA | 2 / 15 | 2.67 | 9.9 + 57.8 | 10.39 |
-| StagedVulBERT | 4 / 16 | 3.83 | 69.6 + 49.3 | 11.72 |
+| LongVul | 12 / 16 | 4.77 | 45.94 | 3.63 |
+| SEA | 2 / 15 | 2.67 | 67.71 | 10.39 |
+| ModernBERT | 2 / 16 | 4.21 | 45.13 | 8.09 |
+| LeanCode | 2 / 16 | 4.63 | 38.44 | 6.43 |
+| StagedVulBERT | 4 / 16 | 3.83 | 118.95 | 11.72 |
+| VulnScout | 11 / 21 | 0.11 | 70.17 | 1.67 |
+| XLNetVD | 3 / 15 | 3.09 | 54.70 | 9.40 |
 
-测试耗时覆盖全部 3,594 个函数，峰值为单张 RTX 4090 上 PyTorch 的已分配显存。汇总表从逐函数预测重算，包含完整长度分层和计算成本。[整体指标](results/main_experiments/megavul/comparison/rq1.csv) · [长度分层](results/main_experiments/megavul/comparison/rq2.csv) · [计算成本](results/main_experiments/megavul/comparison/cost.csv)
+训练耗时按各轮训练步骤累计，LeanCode 另计教师训练和词元重要性估计，VulnScout 另计训练和验证特征提取。测试耗时覆盖全部 3,594 个函数，峰值为单张 RTX 4090 上 PyTorch 的已分配显存。汇总表从逐函数预测重算，包含完整长度分层和计算成本。[整体指标](results/main_experiments/megavul/comparison/rq1.csv) · [长度分层](results/main_experiments/megavul/comparison/rq2.csv) · [计算成本](results/main_experiments/megavul/comparison/cost.csv)
 
 [PrimeVul、SecVulEval 主表](results/main_experiments/repair_guided_attention/report.md) · [逐种子指标](results/main_experiments/repair_guided_attention/primevul_secvuleval_comparison.csv) · [修复区域与长度分布](results/motivation/report.md) · [第三个数据集的选择依据](results/motivation/third_dataset_survey.md)
 

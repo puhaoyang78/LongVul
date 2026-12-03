@@ -162,7 +162,7 @@ def run(dataset,method,seed,*,smoke_only=False):
     epochs = 15 if method=="xlnetvd" else 16
     amp = method!="leancode"
     eval_amp = modern
-    model_factory = partial(new_model,method,prior)
+    model_factory = partial(build_classifier,method,prior)
     set_seed(seed)
     model = model_factory()
     optimizer = xlnet_optimizer if method=="xlnetvd" else None
