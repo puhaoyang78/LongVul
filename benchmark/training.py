@@ -24,6 +24,7 @@ def train_epoch(model, loader, optimizer, scheduler, *, bf16=False):
     model.train()
     losses = []
     components = {}
+    counts = {}
     accumulation = BATCH_SIZE // (loader.batch_size or loader.batch_sampler.batch_size)
     for i, batch in enumerate(loader):
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):
@@ -43,8 +44,11 @@ def train_epoch(model, loader, optimizer, scheduler, *, bf16=False):
         losses.append(loss.detach())
         for name, value in report.get("loss_components", {}).items():
             components.setdefault(name, []).append(value.detach())
+        for name, value in report.get("batch_counts", {}).items():
+            counts.setdefault(name, []).append(value.detach())
     result = dict(train_loss=torch.stack(losses).mean().item())
     result.update({name: torch.stack(values).mean().item() for name, values in components.items()})
+    result.update({name: torch.stack(values).sum().item() for name, values in counts.items()})
     return result
 
 

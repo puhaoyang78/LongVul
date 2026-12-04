@@ -96,4 +96,35 @@ SEA 和 StagedVulBERT 的正式入口会先执行真实训练样本的 GPU 检�
 
 [PrimeVul、SecVulEval 主表](results/main_experiments/repair_guided_attention/report.md) · [逐种子指标](results/main_experiments/repair_guided_attention/primevul_secvuleval_comparison.csv) · [修复区域与长度分布](results/motivation/report.md) · [第三个数据集的选择依据](results/motivation/third_dataset_survey.md)
 
+### 修复截断与消融，Seed 42
+
+RQ2 的三数据集长度主表统一使用原始 CodeBERT BPE。PrimeVul_original 和 SecVulEval 的修复截断分析按照前 510 个正文 BPE 的修复 Token 可见性分组，读取已有 Test 预测。配对表使用漏洞侧分组并保留完整配对。词元长度的补充验证比较两种 Tokenizer 的分组重合度与长函数 MCC。[修复截断结果](results/main_experiments/rq2_repair_truncation.md)
+
+```bash
+for dataset in primevul_paired secvuleval megavul; do
+    python -m benchmark.evaluation tokenizer-sensitivity "$dataset" --seeds 42
+done
+for dataset in primevul_paired secvuleval; do
+    python -m benchmark.evaluation repair-truncation "$dataset" --seeds 42
+    for ablation in without_context without_repair_guidance without_utility_gating mean_pooling; do
+        python -m vendor.LongVul.train "$dataset" --seed 42 --ablation "$ablation" --smoke
+        python -m vendor.LongVul.train "$dataset" --seed 42 --ablation "$ablation"
+    done
+    python -m benchmark.evaluation ablation "$dataset" --seeds 42
+done
+```
+
+RQ3 在 PrimeVul_original 和 SecVulEval 上使用相同的优化配置训练四种消融。去除效用门控的版本以探测收益绝对值加权，逐轮记录正、负收益次数。均值池化使用有效行的等权平均，与仅使用分类 BCE 的可学习注意力对比。各数据集的 `comparison/rq3.csv` 统一按原始 UniXcoder 正文 BPE 计算，包括整体、长函数和超长函数 MCC。
+
+Seed 42 下，完整 LongVul 在两个数据集的三个 MCC 口径均最高。仅用 BCE 的行注意力相对均值池化，在 PrimeVul_original 的 >510 BPE 组低 0.0665，在 SecVulEval 的同口径组高 0.0139。[PrimeVul_original 消融表](results/main_experiments/primevul_paired/comparison/rq3.csv) · [SecVulEval 消融表](results/main_experiments/secvuleval/comparison/rq3.csv)
+
+### RQ4 与 RQ5 机制分析
+
+机制分析使用 PrimeVul_original Seed 42 的原始 UniXcoder BPE 分层。RQ4 使用正式模型实际构建的跨窗口语句边分组。RQ5 先按修复 Token 占比比较检测性能，再复用最佳检查点，在固定融合后行表示上比较修复行和匹配普通行的读出贡献。[机制分析报告与逐样本结果](results/main_experiments/primevul_paired/comparison/rq4_rq5_report.md)
+
+```bash
+python -m diagnostics.mechanisms --smoke
+python -m diagnostics.mechanisms
+```
+
 正式运行的配置、逐轮指标、逐函数预测和分层结果位于 `results/main_experiments/<dataset>/<method>/seed<seed>/`。最佳权重保存在对应的 `checkpoints/` 路径。PrimeVul 三个上游基线延续已有结果路径。历史实验数据保留于 [results](results/)；整理前的实现、引用与运行命令可在提交 `5326ef1` 查阅。

@@ -19,6 +19,9 @@ WINDOW_BATCH = 8
 MATCH_WIDTH = 128
 RELATION_TYPES = ("condition", "declaration", "assignment")
 PROBE_MASS = .25
+METHOD = "repair_guided_attention"
+ABLATIONS = ("without_context", "without_repair_guidance", "without_utility_gating", "mean_pooling")
+ABLATION_DATASETS = ("primevul_paired", "secvuleval")
 
 
 def window_ends(length, line_cuts):
@@ -113,9 +116,10 @@ def encode_source(code, ids, offsets, tokenizer, parser):
 
 
 class FullFunctionData:
-    def __init__(self, dataset, split, tokenizer):
+    def __init__(self, dataset, split, tokenizer, *, repair_training=True):
         start = perf_counter()
-        rows = dataset_rows(dataset, split, with_diff=split == "train")
+        with_repair = split == "train" and repair_training
+        rows = dataset_rows(dataset, split, with_diff=with_repair)
         parser = source_parser()
         self.split = split
         self.features = []
@@ -123,7 +127,7 @@ class FullFunctionData:
             for row, code, ids, offsets in zip(batch, texts, encoded["input_ids"], encoded["offset_mapping"], strict=True):
                 feature = encode_source(code, ids, offsets, tokenizer, parser)
                 feature.update(sample_key=row["sample_key"], target=row["target"])
-                if split == "train":
+                if with_repair:
                     edits = row["lines_ground_truth"] if row["diff_reliable"] else []
                     feature["repair"] = torch.tensor(np.isin(feature["line_numbers"], edits))
                 self.features.append(feature)
@@ -192,25 +196,38 @@ class RelationAttention(nn.Module):
 
 
 class FullFunctionClassifier(nn.Module):
-    def __init__(self, encoder, positive_weight):
+    def __init__(self, encoder, positive_weight, *, ablation=None):
         super().__init__()
+        if ablation is not None and ablation not in ABLATIONS:
+            raise ValueError(f"Unknown LongVul ablation: {ablation}")
         self.encoder = encoder
         self.positive_weight = positive_weight
+        self.repair_training = ablation not in ("without_repair_guidance", "mean_pooling")
+        self.utility_gating = ablation != "without_utility_gating"
         width = encoder.config.hidden_size
         self.importance = nn.Linear(width, 1, bias=False)
         self.head = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, MATCH_WIDTH),
                                   nn.GELU(), nn.Dropout(.1), nn.Linear(MATCH_WIDTH, 1))
         self.context = RelationAttention(width)
+        # Match the initialization and RNG state of shared modules across runs.
+        if ablation == "without_context":
+            self.context = None
+        if ablation == "mean_pooling":
+            self.importance = None
         self.window_gradients = None
 
     def attention_readout(self, lines, counts, batch, details=False):
         """Use the value of a repair probe to supervise the autonomous attention."""
         with torch.autocast(device_type=lines.device.type, enabled=False):
             lines = lines.float()
-            scores = self.importance(lines).flatten().split(counts)
             states = lines.split(counts)
-            attention = [s.softmax(0) for s in scores]
-            pooled = torch.stack([a @ h for a, h in zip(attention, states, strict=True)])
+            if self.importance is None:
+                pooled = torch.stack([h.mean(0) for h in states])
+                attention = [h.new_full((len(h),), 1 / len(h)) for h in states] if details else None
+            else:
+                scores = self.importance(lines).flatten().split(counts)
+                attention = [s.softmax(0) for s in scores]
+                pooled = torch.stack([a @ h for a, h in zip(attention, states, strict=True)])
             logits = self.head(pooled).flatten()
             result = dict(logits=logits, probability=logits.sigmoid())
             if details:
@@ -221,7 +238,7 @@ class FullFunctionClassifier(nn.Module):
             labels = batch["labels"].float()
             bce = F.binary_cross_entropy_with_logits(logits, labels, pos_weight=logits.new_tensor(self.positive_weight))
             result.update(loss=bce, loss_components=dict(function_bce=bce))
-            if not self.training or "repair" not in batch:
+            if not self.training or not self.repair_training or "repair" not in batch:
                 return result
             owners, probes, gaps = [], [], []
             for i, (h, mask) in enumerate(zip(states, batch["repair"].split(counts), strict=True)):
@@ -240,7 +257,8 @@ class FullFunctionClassifier(nn.Module):
                 gaps.append(gap)
                 owners.append(i)
             zero = logits.new_zeros(())
-            auxiliary, gain_sum, positive_count = zero, zero, zero
+            auxiliary, gain_sum = zero, zero
+            positive_count = negative_count = logits.new_zeros((), dtype=torch.long)
             if owners:
                 with torch.no_grad():
                     # Both scores use exactly the same head with classifier dropout disabled.
@@ -250,12 +268,18 @@ class FullFunctionClassifier(nn.Module):
                             compared = layer(compared)
                     base, probe = compared.flatten().chunk(2)
                     sign = 2 * labels[owners] - 1
-                    gains = ((sign * probe).sigmoid() - (sign * base).sigmoid()).clamp_min(0)
-                    gain_sum, positive_count = gains.sum(), (gains > 0).sum()
-                auxiliary = (gains * torch.stack(gaps)).sum() / len(counts)
+                    gains = (sign * probe).sigmoid() - (sign * base).sigmoid()
+                    weights = gains.clamp_min(0) if self.utility_gating else gains.abs()
+                    gain_sum, positive_count = weights.sum(), (gains > 0).sum()
+                    if not self.utility_gating:
+                        negative_count = (gains < 0).sum()
+                auxiliary = (weights * torch.stack(gaps)).sum() / len(counts)
             result["loss"] = bce + auxiliary
             result["loss_components"].update(repair_attention_loss=auxiliary, probe_gain_per_function=gain_sum/len(counts),
                     positive_probes_per_batch=positive_count.float(), eligible_probes_per_batch=zero + len(owners))
+            if not self.utility_gating:
+                result["batch_counts"] = dict(positive_probe_count=positive_count,
+                                             negative_probe_count=negative_count)
             return result
 
     def encode_chunk(self, ids, lengths, positions, line_ids, membership, line_count):
@@ -289,5 +313,6 @@ class FullFunctionClassifier(nn.Module):
 
     def forward(self, batch, *, details=False):
         lines = self.encode_lines(batch)
-        lines = self.context(lines, batch["spans"], batch["edges"])
+        if self.context is not None:
+            lines = self.context(lines, batch["spans"], batch["edges"])
         return self.attention_readout(lines, batch["counts"].tolist(), batch, details)
