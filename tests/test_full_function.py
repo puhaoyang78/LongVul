@@ -10,7 +10,10 @@ from vendor.LongVul.model import (ABLATIONS, PROBE_MASS, FullFunctionClassifier,
                                   collate, encode_source, physical_lines, window_ends)
 from vendor.LongVul.syntax import source_parser
 from vendor.LongVul.train import masked_attention_logits, position_matched_background
-from diagnostics.mechanisms import readout_contribution, relation_group, sparsity_group, verify_replay
+from diagnostics.mechanisms import (METHOD, NO_CONTEXT, REPAIR_RELATIONS, edge_attributes, match_edges,
+                                    readout_contribution, relation_group, repair_attention_ranking,
+                                    repair_relation_edges, sparsity_group, subgroup_results, verify_replay)
+from diagnostics.probe_utility import epoch_probes, fractions
 
 class EmbeddingEncoder(nn.Module):
     def __init__(self):
@@ -180,6 +183,50 @@ class FullFunctionTest(unittest.TestCase):
         self.assertEqual(sparsity_group(0, 1020), "")
         self.assertEqual(sparsity_group(51, 1020), "Sparse")
         self.assertEqual(sparsity_group(52, 1020), "Non-sparse")
+
+    def test_repair_edges_use_destination_or_actual_source_span(self):
+        source = dict(line_numbers=np.array([9,12,13,14,21,25]),spans=torch.tensor([[0,2],[2,4],[4,5]]),
+                      edges=torch.tensor([[0,2],[1,1],[4,1],[5,0],[5,2]]))
+        related = repair_relation_edges(source,[12,14])
+        np.testing.assert_array_equal(related,[False,True,True,True,False])
+        geometry = edge_attributes(source)
+        np.testing.assert_array_equal(geometry[3],[2,13,2])
+        a,b = match_edges(related,geometry,np.random.default_rng(42))
+        for lhs,rhs in zip((a,b),match_edges(related,geometry,np.random.default_rng(42)),strict=True):
+            np.testing.assert_array_equal(lhs,rhs)
+        self.assertEqual(len(set(a)),len(set(b)))
+        self.assertEqual(len(a),2)
+        self.assertTrue(related[a].all())
+        self.assertFalse(related[b].any())
+
+    def test_repair_relation_pair_uses_the_vulnerable_side_cohort(self):
+        members = [
+            dict(target=1,original_bpe=600,group=REPAIR_RELATIONS[0],parse_warning=False),
+            dict(target=0,original_bpe=150,group="",parse_warning=False),
+        ]
+        for row,p,q in zip(members,[.8,.3],[.4,.3],strict=True):
+            row[METHOD+"_probability"] = p
+            row[NO_CONTEXT+"_probability"] = q
+        table = subgroup_results(members,"group",REPAIR_RELATIONS,NO_CONTEXT,[(0,1)])
+        record = next(r for r in table if r["method"]==METHOD and r["group"]==REPAIR_RELATIONS[0])
+        self.assertEqual((record["samples"],record["pairs"],record["p_c"],record["pair_ranking_accuracy"]),(1,1,1,1))
+        self.assertGreater(record["pair_logit_margin_median"],0)
+
+    def test_probe_counts_keep_zero_separate_from_missing_negative(self):
+        row = dict(optimizer_steps=3,eligible_probes_per_batch=float(np.float32(10/3)),
+                   positive_probes_per_batch=float(np.float32(4/3)))
+        gated = epoch_probes(row,3)
+        self.assertEqual((gated["positive"],gated["negative"],gated["zero"],gated["nonpositive_unresolved"]),
+                         (4,None,None,6))
+        ungated = epoch_probes(dict(row,positive_probe_count=4,negative_probe_count=5),3)
+        self.assertEqual(ungated["zero"],1)
+        self.assertAlmostEqual(fractions(ungated)["negative_among_nonzero"],5/9)
+        with self.assertRaises(ValueError):
+            epoch_probes(dict(row,positive_probe_count=3,negative_probe_count=5),3)
+
+    def test_attention_rank_counts_ties_as_half(self):
+        self.assertEqual(repair_attention_ranking([.1,.4],[.1,.2]),.625)
+        self.assertEqual(repair_attention_ranking([.2,.2],[.2,.2]),.5)
 
     def test_replay_rejects_even_tiny_fixed_threshold_disagreement(self):
         sample = {"example_probability": .5}

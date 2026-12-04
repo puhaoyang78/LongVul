@@ -120,7 +120,11 @@ Seed 42 下，完整 LongVul 在两个数据集的三个 MCC 口径均最高。�
 
 ### RQ4 与 RQ5 机制分析
 
-机制分析使用 PrimeVul_original Seed 42 的原始 UniXcoder BPE 分层。RQ4 使用正式模型实际构建的跨窗口语句边分组。RQ5 先按修复 Token 占比比较检测性能，再复用最佳检查点，在固定融合后行表示上比较修复行和匹配普通行的读出贡献。[机制分析报告与逐样本结果](results/main_experiments/primevul_paired/comparison/rq4_rq5_report.md)
+**RQ4 · Cross-window Context Modeling** 使用 PrimeVul_original Seed 42 的 UniXcoder 长函数，按正式模型构建的跨窗口语句关系是否与修复区域相交分组，并在固定检查点上等量移除修复相关边和背景边。
+
+**RQ5 · Repair-utility Guidance Analysis** 使用 PrimeVul_original 和 SecVulEval 的已有训练日志统计修复探测收益，在 PrimeVul_original 的同一组位置匹配行上比较完整模型与两种消融的注意力。两项分析复用已有模型，新增训练次数为 0。
+
+[RQ4 与 RQ5 结果及复现说明](results/main_experiments/primevul_paired/comparison/rq4_rq5_utility_report.md) · [已有关系分组、行读出移除与修复稀疏性分析](results/main_experiments/primevul_paired/comparison/rq4_rq5_report.md)
 
 ```bash
 python -m diagnostics.mechanisms --smoke
