@@ -56,5 +56,3 @@ python -m longvul train primevul_paired --data-dir "$DATA_DIR" --seed 42 --devic
 ```
 
 Training starts with the pinned [UniXcoder base-nine weights](https://huggingface.co/microsoft/unixcoder-base-nine/tree/5f0dc256eb0904af496d427451da5d7f90261676). The paper configuration uses 512 positions per window, 16 epochs, batch size 8, learning rate `2e-5`, and 10% linear warmup. The earliest epoch with the highest full validation MCC supplies `runs/<dataset>/seed<seed>/best.safetensors`. Repeating the same training command resumes from the last saved epoch.
-
-Dataset preparation and parts of the training and evaluation code are adapted from [RGCL](https://github.com/puhaoyang78/RGCL) at `d8570b98fabe92caf15bcc075ac7796ef307b3b3`. [RGCL license](licenses/RGCL-MIT.txt)
